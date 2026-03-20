@@ -1,439 +1,340 @@
-# fsharp-agent-core — High-Level Design
+# fsharp-agent-core — Design
 
-A provider-agnostic LLM agent core written in F#.
-All effectful operations compose on the `AsyncResult` rail (Railway-Oriented Programming).
-No mutable state in the agent or config layers.
+This document walks through how the system is structured and why, using diagrams to illustrate key ideas. It is not an exhaustive API reference — it is a guided tour.
 
 ---
 
-## 1. Layered Architecture
+## Overview
+
+At its core this is a **provider-agnostic LLM agent** built in F#. You give it a prompt, it talks to a language model, and if the model decides it needs to call a tool (search the web, read a file, do a calculation) the agent executes the tool and feeds the result back — looping until the model is done.
+
+The design rests on two pillars:
+
+- **Railway-Oriented Programming (ROP)** — every operation that can fail returns `AsyncResult<'a>` (`Async<Result<'a, AppError>>`). Errors propagate automatically without exceptions or null checks.
+- **Provider abstraction** — the agent core never talks to Anthropic, Ollama, or Groq directly. It talks to an `IInferenceProvider` interface. Swapping the backend is a config change.
+
+---
+
+## 1. System at a Glance
+
+Five layers, each with a single responsibility. The arrows show the direction of calls — the CLI wires everything together at startup, then hands off to the Agent.
 
 ```plantuml
-@startuml architecture
+@startuml overview
 skinparam componentStyle rectangle
-skinparam linetype ortho
+skinparam defaultFontSize 13
+ 
 
-package "CLI Layer" {
-    [Commands]
-    [Display]
-}
-
-package "Agent Layer" {
-    [Core\n(agentic loop)]
-    [Memory\n(sliding-window history)]
-    [Tools\n(dispatch + handlers)]
-}
-
-package "Provider Layer" {
-    interface "IInferenceProvider" as IIP
-    [AnthropicProvider]
-    [OllamaProvider]
-    [OpenAICompatibleProvider]
-    [ProviderFactory]
-}
-
-package "Config Layer" {
-    [Config\n(load + resolve)]
-    [ConfigTypes]
-}
-
-package "Core Layer" {
-    [Error\n(AppError DUs\nAsyncResult CE\nResult CE)]
-}
-
-package "External" {
-    [Anthropic API]
-    [Ollama /v1/chat/completions]
-    [OpenAI-compatible APIs\n(Groq, etc.)]
-    [DuckDuckGo Instant Answer]
-    [Wikipedia Search API]
-}
-
-[Commands]         --> [Core\n(agentic loop)]
-[Commands]         --> [Config\n(load + resolve)]
-[Commands]         --> [ProviderFactory]
-[Display]          --> [Commands]
-
-[Core\n(agentic loop)] --> [Memory\n(sliding-window history)]
-[Core\n(agentic loop)] --> [Tools\n(dispatch + handlers)]
-[Core\n(agentic loop)] --> IIP
-
-[ProviderFactory]  --> IIP
-IIP                <|.. [AnthropicProvider]
-IIP                <|.. [OllamaProvider]
-IIP                <|.. [OpenAICompatibleProvider]
-
-[AnthropicProvider]          --> [Anthropic API]
-[OllamaProvider]             --> [Ollama /v1/chat/completions]
-[OpenAICompatibleProvider]   --> [OpenAI-compatible APIs\n(Groq, etc.)]
-[Tools\n(dispatch + handlers)] --> [DuckDuckGo Instant Answer]
-[Tools\n(dispatch + handlers)] --> [Wikipedia Search API]
-
-[Config\n(load + resolve)] ..> [ConfigTypes]
-[Commands]         ..> [Error\n(AppError DUs\nAsyncResult CE\nResult CE)]
-[Core\n(agentic loop)] ..> [Error\n(AppError DUs\nAsyncResult CE\nResult CE)]
-@enduml
-```
-
----
-
-## 2. Agentic Loop — Sequence Diagram
-
-The loop is tail-recursive. Each iteration calls the provider, then either terminates (EndTurn / MaxTokens) or executes tools and recurses.
-
-```plantuml
-@startuml agent_loop
 actor User
-participant "CLI\nCommands" as CLI
-participant "Agent\nCore" as Core
-participant "Agent\nMemory" as Mem
-participant "IInference\nProvider" as Prov
-participant "Tools\nDispatcher" as Tools
-participant "External\nAPIs" as Ext
 
-User  -> CLI   : prompt / REPL input
-CLI   -> Core  : run(config, systemPrompt, userMessage)
+package "CLI" {
+    [Commands]
+}
 
-Core  -> Mem   : addUserMessage → AgentState₀
+package "Agent" {
+    [Core]
+    [Memory]
+    [Tools]
+}
 
-loop until EndTurn | MaxTokens | MaxTurns
-    Core  -> Mem   : toMessages(state) → Message list
-    Core  -> Prov  : Complete(InferenceRequest)
-    Prov  -> Ext   : HTTP POST (chat completions)
-    Ext  --> Prov  : JSON response
-    Prov --> Core  : InferenceResponse\n(Content, StopReason, TokensUsed)
+package "Providers" {
+    [IInferenceProvider]
+    [Anthropic / Ollama / OpenAI-compat]
+}
 
-    alt StopReason = EndTurn | MaxTokens | StopSequence
-        Core  -> Mem : addAssistantMessage → AgentStateₙ
-        Core --> CLI : Ok lastText
-    else StopReason = ToolUse
-        Core  -> Mem   : addToolCall → state'
-        Core  -> Tools : executeAll(calls)
-        loop for each ToolCall
-            Tools -> Ext : HTTP (DuckDuckGo / Wikipedia / filesystem)
-            Ext  --> Tools : raw result
-            Tools --> Core : ToolResult
-        end
-        Core  -> Mem   : addToolResult(s) → state''
-        Core  -> Mem   : prune(state'') → state'''
-        note right of Core : recurse with state'''
-    end
-end
+package "Config" {
+    [providers.json + .env]
+}
 
-CLI --> User : rendered response
+package "Core Infrastructure" {
+    [AsyncResult / AppError]
+}
+
+User       --> [Commands]       : chat "..."
+[Commands] --> [Core]           : run(config, prompt)
+[Commands] --> [providers.json + .env] : load
+[Commands] --> [IInferenceProvider]    : create via factory
+
+[Core]     --> [Memory]         : read/write history
+[Core]     --> [Tools]          : execute tool calls
+[Core]     --> [IInferenceProvider] : Complete(request)
+
+[IInferenceProvider] <.. [Anthropic / Ollama / OpenAI-compat] : implements
+
+[Core]     ..> [AsyncResult / AppError] : all errors flow here
+[Commands] ..> [AsyncResult / AppError]
 @enduml
 ```
 
----
-
-## 3. Provider Class Diagram
-
-```plantuml
-@startuml providers
-skinparam classAttributeIconSize 0
-
-interface IInferenceProvider {
-    + Name        : string
-    + ToolSupport : ToolSupport
-    + Complete(req: InferenceRequest) : AsyncResult<InferenceResponse>
-}
-
-enum ToolSupport {
-    Native
-    Emulated
-    NoTools
-}
-
-class AnthropicProvider {
-    - apiKey  : string
-    - client  : HttpClient
-    + ToolSupport = Native
-    + Complete(req) : AsyncResult<InferenceResponse>
-}
-
-class OllamaProvider {
-    - baseUrl  : string
-    - model    : string
-    - endpoint : string  // /v1/chat/completions
-    + ToolSupport = Native
-    + Complete(req) : AsyncResult<InferenceResponse>
-}
-
-class OpenAICompatibleProvider {
-    - name    : string
-    - baseUrl : string
-    - model   : string
-    - apiKey  : string option
-    + ToolSupport = Native
-    + Complete(req) : AsyncResult<InferenceResponse>
-}
-
-class ProviderFactory {
-    + fromConfig(cfg) : Result<IInferenceProvider, AppError>
-    + fromConfigWithModel(modelOverride, cfg) : Result<IInferenceProvider, AppError>
-    + buildAll(cfgs) : IInferenceProvider list * (string * AppError) list
-}
-
-IInferenceProvider <|.. AnthropicProvider
-IInferenceProvider <|.. OllamaProvider
-IInferenceProvider <|.. OpenAICompatibleProvider
-IInferenceProvider --> ToolSupport
-
-ProviderFactory ..> IInferenceProvider : creates
-ProviderFactory ..> AnthropicProvider
-ProviderFactory ..> OllamaProvider
-ProviderFactory ..> OpenAICompatibleProvider
-@enduml
-```
+The Config layer is only involved at **startup**. Once the provider is created, the agent loop runs entirely within the Agent and Provider layers.
 
 ---
 
-## 4. Domain Type Hierarchy
+## 2. Starting a Chat — The Startup Path
+
+Before the first word reaches the model, three things must succeed: config loads, the right provider is resolved, and env-var secrets are expanded. Any failure short-circuits on the error rail.
 
 ```plantuml
-@startuml types
+@startuml startup
+skinparam activityFontSize 13
 
-package "Message (DU)" {
-    class UserMessage       { content: string }
-    class AssistantMessage  { content: string }
-    class SystemMessage     { content: string }
-    class AssistantToolCall { calls: ToolCall list }
-    class ToolResultMessage { toolCallId: string\ncontent: string }
-}
-
-class ToolCall {
-    + Id    : string
-    + Name  : string
-    + Input : Dictionary<string, obj>
-}
-
-class ToolDefinition {
-    + Name        : string
-    + Description : string
-    + Parameters  : Map<string, ParameterSchema>
-    + Required    : string list
-}
-
-class ParameterSchema {
-    + Type       : string
-    + Description: string
-    + Required   : bool
-    + EnumValues : string list option
-}
-
-class AgentState {
-    + History  : Message list
-    + Turns    : int
-    + MaxTurns : int
-}
-
-class InferenceRequest {
-    + Model     : string
-    + Messages  : Message list
-    + Tools     : ToolDefinition list option
-    + MaxTokens : int
-}
-
-class InferenceResponse {
-    + Content    : ResponseContent
-    + TokensUsed : TokenUsage
-    + StopReason : StopReason
-}
-
-package "ResponseContent (DU)" {
-    class TextContent     { text: string }
-    class ToolCallContent { calls: ToolCall list }
-    class Mixed           { text: string\ncalls: ToolCall list }
-}
-
-package "StopReason (DU)" {
-    class EndTurn
-    class ToolUse
-    class MaxTokens
-    class StopSequence
-    class Other { value: string }
-}
-
-AssistantToolCall  "1" *-- "many" ToolCall
-ToolDefinition     "1" *-- "many" ParameterSchema
-AgentState         "1" *-- "many" UserMessage
-AgentState         "1" *-- "many" AssistantMessage
-AgentState         "1" *-- "many" AssistantToolCall
-AgentState         "1" *-- "many" ToolResultMessage
-InferenceRequest   ..> ToolDefinition
-InferenceResponse  ..> StopReason
-InferenceResponse  ..> ResponseContent
-@enduml
-```
-
----
-
-## 5. Config Loading — Activity Diagram
-
-```plantuml
-@startuml config_loading
 start
 
-:DotEnv.Load(".env")\n(optional, ignoreExceptions)|
+:Parse CLI flags\n(--provider, --model, --providers-file);
 
-:File.Exists(providers.json)?;
-if (exists?) then (no)
-    :Error — FileNotFound;
+:Load providers.json;
+if (file missing?) then (yes)
+    #pink:Error: FileNotFound;
     stop
 endif
 
-:File.ReadAllText → JSON string;
-
-:parseProvidersFile\n(manual JSON mapping — no reflection);
-if (parse ok?) then (no)
-    :Error — ParseFailure;
+:Find the active provider by name;
+if (not found?) then (yes)
+    #pink:Error: MissingProvider;
     stop
 endif
 
-:return AppConfig\n(Providers list, ActiveProvider, MaxTurns = 20);
-
+:Expand env-var placeholders\ne.g. ${ANTHROPIC_API_KEY} → actual key;
 note right
-  Env-var placeholders
-  (${VAR}) are NOT
-  resolved here.
+  Only done for the
+  selected provider.
+  Other providers'
+  missing keys are ignored.
 end note
-
-:resolveActive(overrideName, cfg);
-
-:findProvider(name) → raw ProviderConfig;
-if (found?) then (no)
-    :Error — MissingProvider;
+if (env var unset?) then (yes)
+    #pink:Error: UnresolvedEnvVar;
     stop
 endif
 
-:resolveProvider\n(expand ${VAR} in apiKey / baseUrl);
-if (all vars resolved?) then (no)
-    :Error — UnresolvedEnvVar;
-    stop
-endif
+:Create IInferenceProvider\nvia ProviderFactory;
 
-:Ok ProviderConfig\n(ready for ProviderFactory);
-
+#palegreen:Agent is ready — begin loop;
 stop
 @enduml
 ```
 
+The key insight: env-var resolution is **deferred** to the moment a provider is selected. If you run `--provider ollama-local`, the missing `ANTHROPIC_API_KEY` is never checked.
+
 ---
 
-## 6. Error Rail — Type Hierarchy
+## 3. The Agent Loop
+
+This is the heart of the system. The loop is **tail-recursive** — each turn produces a new immutable `AgentState` and either stops or calls itself again.
 
 ```plantuml
-@startuml errors
-skinparam classAttributeIconSize 0
+@startuml loop_simple
+skinparam defaultFontSize 13
 
-class AppError << (U,#ADD1B2) DU >> {
-    ConfigErr(ConfigError)
-    ProviderErr(ProviderError)
-    ToolErr(ToolError)
-    MaxTurnsExceeded
-    Unexpected(message)
+[*] --> AddMessage : user prompt
+
+state "Agent Loop" as loop {
+    AddMessage    --> CallProvider
+    CallProvider  --> ToolUse     : StopReason = ToolUse
+    CallProvider  --> Done        : StopReason = EndTurn\nor MaxTokens
+    CallProvider  --> Done        : Turns >= MaxTurns
+    ToolUse       --> RunTools
+    RunTools      --> PruneHistory
+    PruneHistory  --> CallProvider : next turn
 }
 
-class ConfigError << (U,#ADD1B2) DU >> {
-    FileNotFound(path)
-    ParseFailure(message)
-    MissingProvider(name)
-    UnresolvedEnvVar(varName)
-}
+Done --> [*] : return response to user
 
-class ProviderError << (U,#ADD1B2) DU >> {
-    HttpError(statusCode, body)
-    NetworkFailure(message)
-    ResponseParseError(message)
-    AuthenticationError
-    ModelNotFound(modelName)
-    ToolsNotSupported(providerName)
-}
+AddMessage    : add UserMessage to AgentState
+CallProvider  : provider.Complete(InferenceRequest)
+ToolUse       : extract ToolCall list from response
+RunTools      : dispatch each call, collect ToolResult list
+PruneHistory  : keep SystemMessages + last N messages
+Done          : extract last AssistantMessage from history
+@enduml
+```
 
-class ToolError << (U,#ADD1B2) DU >> {
-    ToolNotFound(name)
-    InvalidArguments(toolName, message)
-    ExecutionFailed(toolName, message)
-}
+The loop never mutates state. Each step takes an `AgentState` and returns a new one. If anything fails (network error, tool error, parse error), the `AsyncResult` error rail short-circuits the whole chain and the error is displayed to the user.
 
-class "AsyncResult<'a>" {
-    = Async<Result<'a, AppError>>
-}
+### What a single turn looks like
 
-AppError *-- ConfigError
-AppError *-- ProviderError
-AppError *-- ToolError
-"AsyncResult<'a>" ..> AppError : Error rail
+```plantuml
+@startuml one_turn
+skinparam sequenceMessageAlign left
+skinparam defaultFontSize 13
+
+participant "Agent Core" as A
+participant "Provider" as P
+participant "Tools" as T
+
+A -> P : Complete(InferenceRequest)\n  model, messages, tool schemas
+
+alt Model answers directly
+    P --> A : InferenceResponse\n  StopReason = EndTurn\n  Content = TextContent "New Delhi is..."
+    A --> A : done
+
+else Model wants a tool
+    P --> A : InferenceResponse\n  StopReason = ToolUse\n  Content = ToolCallContent [web_search]
+    A -> T  : dispatch(web_search, {query: "capital of India"})
+    T --> A : TextResult("[Wikipedia] New Delhi — capital...")
+    A --> A : add tool result to history, loop back
+end
 @enduml
 ```
 
 ---
 
-## 7. Tool Dispatch — Sequence Diagram
+## 4. Tool Calling in Detail
+
+When the model returns `StopReason = ToolUse`, the agent extracts the tool calls, executes them in sequence, and appends the results to history before the next turn.
 
 ```plantuml
-@startuml tool_dispatch
+@startuml tools
+skinparam defaultFontSize 13
+
 participant "Agent Core" as Core
-participant "Tools.executeAll" as Exec
-participant "Tools.dispatch" as Disp
-participant "handleWebSearch" as WS
-participant "DuckDuckGo API" as DDG
-participant "Wikipedia API" as Wiki
-participant "handleReadFile" as RF
-participant "handleWriteFile" as WF
-participant "handleCalculator" as Calc
+participant "dispatch()" as D
+participant "web_search" as WS
+participant "DuckDuckGo" as DDG
+participant "Wikipedia" as Wiki
 
-Core -> Exec : executeAll(calls: ToolCall list)
+Core -> D : dispatch({name="web_search", input={query=...}})
 
-loop for each ToolCall
-    Exec -> Disp : dispatch(call)
+D -> WS : handleWebSearch
 
-    alt call.Name = "web_search"
-        Disp -> WS : handleWebSearch(input)
-        WS   -> DDG  : GET /api/duckduckgo (instant answer)
-        DDG --> WS   : JSON
-        alt DDG returned results
-            WS --> Disp : TextResult(answer + abstract + topics)
-        else no DDG results
-            WS -> Wiki : GET /w/api.php?action=query&list=search\n(User-Agent required)
-            Wiki --> WS : JSON search results
-            WS --> Disp : TextResult(wikipedia snippets)
-        end
+WS -> DDG : GET instant answer API\n(no key needed)
+DDG --> WS : JSON response
 
-    else call.Name = "read_file"
-        Disp -> RF : handleReadFile(input)
-        RF --> Disp : TextResult(fileContents)
-
-    else call.Name = "write_file"
-        Disp -> WF : handleWriteFile(input)
-        WF --> Disp : TextResult("wrote N bytes")
-
-    else call.Name = "calculator"
-        Disp -> Calc : handleCalculator(input)
-        note right of Calc : recursive-descent parser\n(+, -, *, /, ^, parentheses)
-        Calc --> Disp : TextResult(result)
-
-    else unknown tool
-        Disp --> Exec : Error(ToolNotFound)
-    end
-
-    Disp --> Exec : (ToolCall * ToolResult)
+alt DDG has an answer
+    WS --> Core : TextResult(answer + abstract)
+else DDG returns nothing
+    WS -> Wiki : GET /w/api.php?action=query&list=search\n+ User-Agent header required
+    Wiki --> WS : JSON search snippets
+    WS --> Core : TextResult(up to 3 Wikipedia snippets)
 end
-
-Exec --> Core : Ok [(ToolCall * ToolResult)]
 @enduml
+```
+
+Other tools are simpler — `read_file` and `write_file` use `System.IO`, and `calculator` runs a small recursive-descent expression parser with no external dependency.
+
+---
+
+## 5. Provider Abstraction
+
+The agent core only knows about `IInferenceProvider`. It does not know whether it is talking to a cloud API or a local model. The factory reads `providers.json` and hands back the right implementation.
+
+```plantuml
+@startuml providers_simple
+skinparam classAttributeIconSize 0
+skinparam defaultFontSize 13
+
+interface IInferenceProvider {
+    + ToolSupport : Native | Emulated | NoTools
+    + Complete(req) : AsyncResult~InferenceResponse~
+}
+
+class AnthropicProvider
+class OllamaProvider
+class OpenAICompatibleProvider
+
+note bottom of AnthropicProvider : cloud API\nrequires ANTHROPIC_API_KEY
+note bottom of OllamaProvider : local model\nno key needed\nPOST /v1/chat/completions
+note bottom of OpenAICompatibleProvider : Groq, Together, etc.\nrequires baseUrl + apiKey
+
+IInferenceProvider <|.. AnthropicProvider
+IInferenceProvider <|.. OllamaProvider
+IInferenceProvider <|.. OpenAICompatibleProvider
+@enduml
+```
+
+### Tool support levels
+
+Not all models support structured tool calling. The `ToolSupport` property on each provider tells the agent how to handle this:
+
+| Level | What happens |
+|---|---|
+| `Native` | Tool schemas sent as structured JSON; model returns `tool_calls` field |
+| `Emulated` | Tool schemas injected into the system prompt as plain text; agent parses JSON from the model's reply |
+| `NoTools` | Tools stripped from the request entirely; model runs as plain assistant |
+
+---
+
+## 6. Conversation Memory
+
+`AgentState` is an immutable record. Every message appended produces a new state. After each tool-use round-trip, the history is **pruned** to prevent the context window growing unboundedly.
+
+```plantuml
+@startuml memory
+skinparam defaultFontSize 13
+
+(*) --> "AgentState\n{ History=[], Turns=0 }"
+
+"AgentState\n{ History=[], Turns=0 }" --> "add SystemMessage (if any)"
+--> "add UserMessage"
+--> "add AssistantToolCall"
+--> "add ToolResultMessage"
+--> "prune()\nkeep SystemMessages +\nlast N non-system messages"
+--> "add AssistantMessage\n(final answer)"
+--> (*)
+@enduml
+```
+
+Pruning always anchors system messages at the front regardless of window size. This means the model never loses its instructions even in long conversations.
+
+---
+
+## 7. Error Handling — The Railway
+
+Instead of throwing exceptions, every layer returns `Result<'a, AppError>`. Errors are typed discriminated unions — no stringly-typed messages, no catching `Exception`.
+
+```plantuml
+@startuml rop
+skinparam defaultFontSize 13
+start
+
+:loadConfig();
+if (file missing / parse failed?) then (Error)
+    #pink:ConfigErr propagated;
+    stop
+endif
+
+:resolveActive();
+if (provider not found / env var unset?) then (Error)
+    #pink:ConfigErr propagated;
+    stop
+endif
+
+:provider.Complete();
+if (HTTP / parse failure?) then (Error)
+    #pink:ProviderErr propagated;
+    stop
+endif
+
+:dispatch tool calls;
+if (tool failed?) then (Error)
+    #pink:ToolErr propagated;
+    stop
+endif
+
+#palegreen:Ok — result returned to CLI;
+stop
+@enduml
+```
+
+The `AppError` type captures exactly where a failure came from:
+
+```
+AppError
+  ├── ConfigErr   → FileNotFound | ParseFailure | MissingProvider | UnresolvedEnvVar
+  ├── ProviderErr → HttpError | NetworkFailure | ResponseParseError | AuthError | ...
+  ├── ToolErr     → ToolNotFound | InvalidArguments | ExecutionFailed
+  └── MaxTurnsExceeded
 ```
 
 ---
 
 ## Key Design Decisions
 
-| Decision | Rationale |
+| Decision | Why |
 |---|---|
-| `AsyncResult<'a>` as primary effect type | Composes async I/O and error handling without exceptions; pattern-matching is exhaustive |
-| Abstraction at `InferenceRequest/Response` not HTTP | Agent core is network-agnostic; providers can be mocked in tests with no HTTP |
-| Env-var resolution deferred to `resolveActive` | Prevents missing keys for unused providers from failing startup |
-| `ToolSupport` enum on provider | Allows graceful fallback to emulated tool mode (JSON-in-system-prompt) for models without native tool calling |
-| Sliding-window memory pruning | Keeps context size bounded; system messages are always preserved |
-| Manual JSON mapping (no reflection) | Avoids source generators / `[<JsonSerializable>]` boilerplate; explicit field names catch schema drift at compile time |
-| DuckDuckGo + Wikipedia fallback | Zero-key web search; DDG handles instant answers, Wikipedia covers factual queries DDG misses |
+| `AsyncResult<'a>` everywhere | Async I/O and error handling compose in one type; no exception handling scattered through the code |
+| Abstraction at `InferenceRequest/Response`, not HTTP | Agent core is network-agnostic; fully testable with a pure mock provider |
+| Env-var resolution deferred to `resolveActive` | A missing `ANTHROPIC_API_KEY` does not break `--provider ollama-local` |
+| `ToolSupport` on the provider | Graceful fallback for models without native tool calling, no per-model if/else in the agent |
+| Immutable `AgentState` | Each turn is a pure function; no concurrency bugs, easy to reason about and test |
+| Sliding-window pruning after tool use | Bounded context growth; system prompt always preserved |
+| DuckDuckGo → Wikipedia fallback | Zero-key web search; DDG covers instant answers, Wikipedia covers factual queries |
