@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/AgentCore.fsproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/AgentTests/AgentTests.fsproj" />
+    <Project Path="tests/ProviderTests/ProviderTests.fsproj" />
+    <Project Path="tests/ToolTests/ToolTests.fsproj" />
+  </Folder>
+</Solution>

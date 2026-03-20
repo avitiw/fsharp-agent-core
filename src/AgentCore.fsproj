@@ -1,0 +1,56 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>AgentCore</AssemblyName>
+    <RootNamespace>AgentCore</RootNamespace>
+    <Optimize>true</Optimize>
+  </PropertyGroup>
+
+  <!-- F# compilation order matters — each file can only reference modules above it. -->
+  <ItemGroup>
+    <!-- ROP infrastructure: error DUs, AsyncResult monad, computation expression -->
+    <Compile Include="Core/Error.fs" />
+
+    <!-- Domain types: Message, ToolCall, InferenceRequest/Response, AgentState -->
+    <Compile Include="Agent/Types.fs" />
+
+    <!-- Config record types (no IO, no JSON dependency) -->
+    <Compile Include="Config/ConfigTypes.fs" />
+
+    <!-- Config loading: .env + providers.json → AppConfig on the Ok rail -->
+    <Compile Include="Config/Config.fs" />
+
+    <!-- Provider contract: IInferenceProvider interface -->
+    <Compile Include="Providers/IInferenceProvider.fs" />
+
+    <!-- Provider implementations (each independent, no shared state) -->
+    <Compile Include="Providers/AnthropicProvider.fs" />
+    <Compile Include="Providers/OllamaProvider.fs" />
+    <Compile Include="Providers/OpenAICompatibleProvider.fs" />
+
+    <!-- Factory: ProviderConfig → IInferenceProvider on the Ok rail -->
+    <Compile Include="Providers/ProviderFactory.fs" />
+
+    <!-- Agent layer -->
+    <Compile Include="Agent/Memory.fs" />
+    <Compile Include="Agent/Tools.fs" />
+    <Compile Include="Agent/Core.fs" />
+
+    <!-- CLI layer -->
+    <Compile Include="CLI/Display.fs" />
+    <Compile Include="CLI/Commands.fs" />
+
+    <!-- Entry point -->
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="dotenv.net" Version="4.0.1" />
+    <PackageReference Include="Spectre.Console" Version="0.54.0" />
+    <PackageReference Include="Spectre.Console.Cli" Version="0.53.1" />
+    <PackageReference Include="System.Text.Json" Version="10.0.5" />
+  </ItemGroup>
+
+</Project>
